@@ -1,0 +1,4 @@
+art_segmentation/data/
+art_segmentation/checkpoints/
+__pycache__/
+*.pyc
