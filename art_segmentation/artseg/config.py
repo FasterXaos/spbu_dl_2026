@@ -6,7 +6,6 @@ DATA_DIR = PACKAGE_ROOT / "data"
 TRAIN_DIR = DATA_DIR / "train"
 LABEL_DIR = DATA_DIR / "train_labels"
 TEST_DIR = DATA_DIR / "test"
-OFFICIAL_LABEL_DIR = DATA_DIR / "official_test_labels"
 CHECKPOINT_DIR = PACKAGE_ROOT / "checkpoints"
 SUBMISSION_DIR = PACKAGE_ROOT / "submissions"
 

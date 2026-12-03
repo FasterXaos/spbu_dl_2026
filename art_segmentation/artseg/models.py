@@ -1,6 +1,19 @@
-"""Реестр архитектур. Новая сеть — функция здесь и имя architecture в RUNS."""
+"""Реестр архитектур. Свои UNet собирает build_model. Готовые сети — load_voc_model и load_yolo11."""
+import hashlib
+import shutil
+from pathlib import Path
+from urllib.request import urlopen
+
 import torch
 from torch import nn
+from torchvision.models.segmentation import (
+    DeepLabV3_ResNet101_Weights,
+    DeepLabV3_ResNet50_Weights,
+    FCN_ResNet101_Weights,
+    deeplabv3_resnet101,
+    deeplabv3_resnet50,
+    fcn_resnet101,
+)
 
 from artseg import config
 
@@ -144,3 +157,77 @@ def build_model(model_name: str) -> nn.Module:
 
 def trainable_parameter_count(model: nn.Module) -> int:
     return sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+
+
+# Готовые сети torchvision. Один словарь классов VOC, веса COCO_WITH_VOC_LABELS_V1.
+VOC_ARCHITECTURES = {
+    "deeplab_resnet50": (deeplabv3_resnet50, DeepLabV3_ResNet50_Weights),
+    "deeplab_resnet101": (deeplabv3_resnet101, DeepLabV3_ResNet101_Weights),
+    "fcn_resnet101": (fcn_resnet101, FCN_ResNet101_Weights),
+}
+
+
+def load_voc_model(architecture: str = "deeplab_resnet50", checkpoint: Path | str | None = None):
+    """DeepLab или FCN с весами COCO+VOC. checkpoint подменяет state_dict той же архитектуры."""
+    if architecture not in VOC_ARCHITECTURES:
+        known = ", ".join(VOC_ARCHITECTURES)
+        raise ValueError(f"неизвестная архитектура {architecture}. Доступны: {known}")
+    torch.set_num_threads(6)
+    build, weights_enum = VOC_ARCHITECTURES[architecture]
+    weights = weights_enum.COCO_WITH_VOC_LABELS_V1
+    model = build(weights=weights)
+    if checkpoint is not None:
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        model.load_state_dict(payload["state_dict"])
+    model.eval()
+    return model, weights.transforms()
+
+
+def load_deeplab(checkpoint: Path | str | None = None):
+    """DeepLabV3-ResNet50. Голова ResNet-50 учится поверх этих весов."""
+    return load_voc_model("deeplab_resnet50", checkpoint)
+
+
+YOLO_WEIGHTS_SHA = {
+    "m": "eb9a06f63e2206c35d68d839b08c362429ebecf933ad54c1ad68b2fd001c17cf",
+    "x": "4e53a5f5fd3ee2ae3361c62169c6bb3ed4ae251dd0e57606e230955aa52d919c",
+}
+
+
+def yolo_weights_path(variant: str) -> Path:
+    """Файл весов YOLO11-seg в папке чекпоинтов. variant — m или x."""
+    if variant not in YOLO_WEIGHTS_SHA:
+        raise ValueError(f"неизвестный YOLO11 {variant}")
+    return config.CHECKPOINT_DIR / f"yolo11{variant}-seg.pt"
+
+
+def ensure_yolo_weights(variant: str) -> Path:
+    """Скачивает yolo11*-seg.pt в чекпоинты, если файла еще нет."""
+    path = yolo_weights_path(variant)
+    if path.is_file():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/ultralytics/assets/releases/download/v8.3.0/{path.name}"
+    temporary = path.with_suffix(".download")
+    print(f"download {url}", flush=True)
+    with urlopen(url, timeout=120) as response, temporary.open("wb") as handle:
+        shutil.copyfileobj(response, handle)
+    digest = hashlib.sha256(temporary.read_bytes()).hexdigest()
+    if digest != YOLO_WEIGHTS_SHA[variant]:
+        temporary.unlink(missing_ok=True)
+        raise ValueError(f"неверный SHA-256 у {path.name}: {digest}")
+    temporary.replace(path)
+    return path
+
+
+def load_yolo11(variant: str):
+    """YOLO11-seg, variant m или x. Веса лежат в checkpoints."""
+    from ultralytics import YOLO
+
+    torch.set_num_threads(6)
+    return YOLO(str(ensure_yolo_weights(variant)))
+
+
+def load_yolo11m():
+    """YOLO11m-seg."""
+    return load_yolo11("m")

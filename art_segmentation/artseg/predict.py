@@ -46,6 +46,9 @@ def available_checkpoints() -> list[dict]:
         return rows
     for path in sorted(config.CHECKPOINT_DIR.glob("*.pt")):
         payload = torch.load(path, map_location="cpu", weights_only=False)
+        # Веса YOLO и головы DeepLab лежат рядом, но это не прогоны UNet из RUNS.
+        if not isinstance(payload, dict) or "model_name" not in payload:
+            continue
         rows.append(
             {
                 "model_name": payload["model_name"],
@@ -333,98 +336,6 @@ def _pair_dice(pred: np.ndarray, true: np.ndarray) -> float:
     return (2.0 * inter) / (pred_sum + true_sum)
 
 
-def kaggle_pair_scores(label_map: np.ndarray, raw_mask: np.ndarray) -> list[tuple[int, float]]:
-    """12 бинарных Dice. Фон не входит. Класса 11 в сети нет, его предсказание пустое."""
-    scores = []
-    for class_id in config.SCORED_CLASS_IDS:
-        true = raw_mask == class_id
-        index = config.ID_TO_INDEX.get(class_id)
-        pred = np.zeros(true.shape, dtype=bool) if index is None else label_map == index
-        scores.append((class_id, _pair_dice(pred, true)))
-    return scores
-
-
-def _kaggle_summary(pair_sums: dict[int, float], images: int) -> dict:
-    per_class = {class_id: pair_sums[class_id] / images for class_id in config.SCORED_CLASS_IDS}
-    mean = float(np.mean(list(per_class.values())))
-    return {"kaggle_dice": mean, "kaggle_per_class": per_class}
-
-
-def _print_kaggle(summary: dict) -> None:
-    print(f"kaggle_dice={summary['kaggle_dice']:.5f}")
-    parts = []
-    for class_id, score in summary["kaggle_per_class"].items():
-        parts.append(f"{class_id}:{config.CLASS_NAMES[class_id]}={score:.3f}")
-    print("  " + " ".join(parts))
-
-
-def score_test(
-    model_name: str | list[str] | tuple[str, ...] | None = None,
-    ensemble: str = "soft",
-) -> dict:
-    """mIoU, Dice и лидербордный Dice по официальным маскам DRAM.
-
-    mIoU и Dice усредняют классы, у которых в тесте есть хоть один пиксель.
-    Пропущенный класс дает 0. kaggle_dice — среднее по 718 картинам и 12 классам
-    3,4,5,8,9,10,11,12,13,15,16,17. Пара без пикселей и в ответе, и в маске равна 1.
-    Фон в kaggle_dice не входит. Номер 11 в сети нет. Маска 255 в mIoU пропускается.
-    """
-    if not config.OFFICIAL_LABEL_DIR.is_dir():
-        raise FileNotFoundError(f"Нет официальных масок в {config.OFFICIAL_LABEL_DIR}")
-    names, method, device, models = _prepare_models(model_name, ensemble)
-    records = list_test_records()
-    confusion = torch.zeros((config.NUM_CLASSES, config.NUM_CLASSES), dtype=torch.float64)
-    by_movement = {}
-    missing = []
-    ignored_pixels = 0
-    pair_sums = {class_id: 0.0 for class_id in config.SCORED_CLASS_IDS}
-    for image_path, movement, label_map in _iter_test_maps(names, method, device, models, records):
-        mask_path = config.OFFICIAL_LABEL_DIR / Path(image_path).with_suffix(".png")
-        if not mask_path.is_file():
-            missing.append(image_path)
-            continue
-        raw = np.array(Image.open(mask_path))
-        target = torch.from_numpy(remap_mask(raw)).unsqueeze(0)
-        if tuple(target.shape[-2:]) != tuple(label_map.shape[-2:]):
-            raise ValueError(f"размер маски и кадра разошелся: {image_path}")
-        ignored_pixels += int((target == config.IGNORE_INDEX).sum())
-        for class_id, score in kaggle_pair_scores(label_map, raw):
-            pair_sums[class_id] += score
-        prediction = torch.from_numpy(np.ascontiguousarray(label_map, dtype=np.int64)).unsqueeze(0)
-        logits = _labels_as_logits(prediction)
-        update_confusion(confusion, logits, target)
-        bucket = by_movement.setdefault(
-            movement, torch.zeros((config.NUM_CLASSES, config.NUM_CLASSES), dtype=torch.float64)
-        )
-        update_confusion(bucket, logits, target)
-    if missing:
-        raise FileNotFoundError(f"нет официальной маски у {len(missing)} картин, первая {missing[0]}")
-    miou, dice, per_class = scores_from_confusion(confusion)
-    kaggle = _kaggle_summary(pair_sums, len(records))
-    source = names[0] if len(names) == 1 else f"ensemble {method} " + ",".join(names)
-    print(f"official test {len(records)} images from {source}")
-    print(f"miou={miou:.4f} dice={dice:.4f} ignored_pixels={ignored_pixels}")
-    _print_classes(per_class)
-    _print_kaggle(kaggle)
-    movements = {}
-    for movement in sorted(by_movement):
-        move_miou, move_dice, _ = scores_from_confusion(by_movement[movement])
-        movements[movement] = {"miou": move_miou, "dice": move_dice}
-        print(f"  {movement}: miou={move_miou:.4f} dice={move_dice:.4f}")
-    return {
-        "models": names,
-        "method": method,
-        "images": len(records),
-        "miou": miou,
-        "dice": dice,
-        "per_class_iou": per_class,
-        "movements": movements,
-        "ignored_pixels": ignored_pixels,
-        "kaggle_dice": kaggle["kaggle_dice"],
-        "kaggle_per_class": kaggle["kaggle_per_class"],
-    }
-
-
 def rle_decode(rle: str, shape: tuple[int, int]) -> np.ndarray:
     """Обратное к mask_to_rle. «-» и пустая строка — пустая маска."""
     if not rle or rle == EMPTY_RLE:
@@ -435,28 +346,6 @@ def rle_decode(rle: str, shape: tuple[int, int]) -> np.ndarray:
     for start, length in zip(starts, lengths):
         flat[start : start + length] = 1
     return flat.reshape(shape, order="F")
-
-
-def score_submission(path: Path | str) -> dict:
-    """Считает kaggle_dice по уже записанному csv, без прогона сети."""
-    path = Path(path)
-    encoded = {}
-    with path.open(newline="", encoding="utf-8") as handle:
-        for record in csv.DictReader(handle):
-            encoded[record["Id"]] = record["EncodedPixel"]
-    records = list_test_records()
-    pair_sums = {class_id: 0.0 for class_id in config.SCORED_CLASS_IDS}
-    for record in records:
-        raw = np.array(Image.open(config.OFFICIAL_LABEL_DIR / Path(record["path"]).with_suffix(".png")))
-        for class_id in config.SCORED_CLASS_IDS:
-            true = raw == class_id
-            rle = encoded.get(submission_id(record["path"], class_id), "")
-            pred = rle_decode(rle, true.shape).astype(bool)
-            pair_sums[class_id] += _pair_dice(pred, true)
-    summary = _kaggle_summary(pair_sums, len(records))
-    print(f"submission {path} images={len(records)}")
-    _print_kaggle(summary)
-    return summary
 
 
 def write_submission(
@@ -521,12 +410,8 @@ def _dice_counts(pred_sum: int, true_sum: int, inter: int) -> float:
     return (2.0 * inter) / (pred_sum + true_sum)
 
 
-def _open_eval_mask(record: dict, official: bool) -> np.ndarray:
-    if official:
-        path = config.OFFICIAL_LABEL_DIR / Path(record["path"]).with_suffix(".png")
-    else:
-        path = record["mask"]
-    return np.array(Image.open(path))
+def _open_eval_mask(record: dict) -> np.ndarray:
+    return np.array(Image.open(record["mask"]))
 
 
 def _person_view(restored: torch.Tensor) -> tuple[np.ndarray, dict]:
@@ -569,7 +454,7 @@ def _gate_rows(model_name: str, records: list[dict], official: bool) -> tuple[li
     rows = []
     other_sum = 0.0
     for image_path, restored in _iter_restored(model_name, records):
-        raw = _open_eval_mask(by_path[image_path], official)
+        raw = _open_eval_mask(by_path[image_path])
         pred, stats = _person_view(restored)
         true = raw == 15
         true_sum = int(true.sum())
@@ -634,8 +519,7 @@ def _sweep_gate(rows: list[dict], other_sum: float) -> tuple[dict, list[dict]]:
 def fit_person_gate(model_name: str = "residual_unet_224") -> dict:
     """Подбирает порог маски person на val. Остальные классы остаются пустыми.
 
-    Порог выбирается по kaggle_dice валидации в исходном размере. На тесте
-    функция ничего не считает.
+    Порог выбирается по Dice валидации в исходном размере.
     """
     _, val_records = make_splits()
     rows, other_sum = _gate_rows(model_name, val_records, official=False)
@@ -660,11 +544,10 @@ def write_person_gate(
     score_name: str,
     threshold: float,
     filename: str = "residual_unet_224_gate.csv",
-) -> dict:
+) -> Path:
     """Пишет сабмит: person остается, только если уверенность не ниже порога.
 
     Остальные оцениваемые классы пишутся как «-». Файл submission.csv не трогает.
-    После записи считает kaggle_dice по официальным маскам.
     """
     if score_name not in _GATE_SCORES:
         raise KeyError(f"Неизвестная уверенность {score_name}")
@@ -672,8 +555,6 @@ def write_person_gate(
     config.SUBMISSION_DIR.mkdir(parents=True, exist_ok=True)
     path = config.SUBMISSION_DIR / out_name
     records = list_test_records()
-    by_path = {record["path"]: record for record in records}
-    pair_sums = {class_id: 0.0 for class_id in config.SCORED_CLASS_IDS}
     kept = 0
     written = 0
     with path.open("w", newline="", encoding="utf-8") as handle:
@@ -681,7 +562,6 @@ def write_person_gate(
         writer.writerow(["Id", "EncodedPixel"])
         seen_ids = set()
         for image_path, restored in _iter_restored(model_name, records):
-            raw = _open_eval_mask(by_path[image_path], official=True)
             pred, stats = _person_view(restored)
             keep = stats["pred_sum"] > 0 and stats[score_name] >= threshold
             if keep:
@@ -697,14 +577,5 @@ def write_person_gate(
                 seen_ids.add(row_id)
                 writer.writerow([row_id, encoded])
                 written += 1
-                truth = raw == class_id
-                prediction = pred if class_id == 15 and keep else np.zeros(truth.shape, dtype=bool)
-                pair_sums[class_id] += _pair_dice(prediction, truth)
-    summary = _kaggle_summary(pair_sums, len(records))
     print(f"gate {path} rows={written} kept_person={kept} score={score_name} threshold={threshold:.6g}")
-    _print_kaggle(summary)
-    summary["kept_person"] = kept
-    summary["path"] = str(path)
-    summary["score"] = score_name
-    summary["threshold"] = threshold
-    return summary
+    return path
