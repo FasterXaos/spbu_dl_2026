@@ -1,0 +1,4 @@
+movie_oracle/data/
+movie_oracle/checkpoints/
+__pycache__/
+*.pyc
